@@ -6,6 +6,7 @@ from flask_login import current_user
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFProtect
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 
 db = SQLAlchemy()
@@ -93,14 +94,33 @@ def create_app(test_config=None):
         return render_template("error.html", code=500, title="Something went wrong", message="Your request couldn’t be completed. Please try again."), 500
 
     with app.app_context():
+        initialize_database()
+
+    return app
+
+
+def initialize_database():
+    """Create tables and seed data safely when several server workers start at once.
+
+    Each step tolerates another worker having done the same work first (duplicate
+    table/column/row errors), so gunicorn with multiple workers can boot on a fresh database.
+    """
+    try:
         db.create_all()
+    except OperationalError:
+        db.session.rollback()
+        db.create_all()
+    try:
         if "is_active" not in {column["name"] for column in inspect(db.engine).get_columns("user")}:
             with db.engine.begin() as connection:
                 connection.execute(text("ALTER TABLE user ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT TRUE"))
-        seed_demo_data()
-        seed_admin()
-
-    return app
+    except OperationalError:
+        db.session.rollback()
+    for seed in (seed_demo_data, seed_admin):
+        try:
+            seed()
+        except IntegrityError:
+            db.session.rollback()
 
 
 def seed_demo_data():
